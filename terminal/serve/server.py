@@ -606,7 +606,10 @@ def common_prefix(a: list, b: list) -> int:
 
 
 def qwen4_reuse_on() -> bool:
-    """STRATA_QWEN4_REUSE=1 enables Qwen4 prompt continuation."""
+    """STRATA_QWEN4_REUSE=1 (or true / yes / on): Qwen4 on strata-q4-lite puts the engine's own reply turns back into a client's history so the prompt
+    extends what the engine holds (Service._q4s_resume_ids), keeps the tokens made after a budget's STOP for the answer pass (Service._q4s_overrun),
+    records what each batch slot holds for that (StrataEngine.generate_batched) and writes one `qwen4 reuse:` line per request in the engine's log.
+    Opt-in: unset, every prompt goes to the engine as the template renders it, as before.  Read at each request, so a restart is not needed."""
     return os.environ.get("STRATA_QWEN4_REUSE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
@@ -2468,7 +2471,7 @@ class StrataEngine:
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
                     elif getattr(self, "q4s_engine", False) is True and qwen4_reuse_on():
-                        # strata-q4-lite reuse is enabled for the resident single-request slot.
+                        # strata-q4-lite (STRATA_QWEN4_REUSE): the single request runs on slot 0's conversation and leaves it there (q4_serve_batch.hpp: solo); a picture request
                         # leaves nothing the next one can use (the engine starts slot 0 over after it).  Written at the leg's DONE (below, and in `finally`)
                         self._slot_hold(self.slot_held, self.slot_last, 0, [])
                         self.slot_used[0] = time.time()
