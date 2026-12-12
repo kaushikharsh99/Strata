@@ -5,6 +5,23 @@
   </picture>
 </p>
 
+> [!NOTE]
+> **Fork Highlights (`kaushikharsh99/Strata`) — Qwen4-35B-A3B Compact Vision + Agentic Tool-Calling & Reasoning-Loop Fixes**
+>
+> This fork stacks upstream unmerged community fixes and additional hardening on top of `Niko1221/Strata` (`origin/main` `7db50583b`), verified end-to-end on Fedora Linux (`strata-q4-lite`, RTX 3050 6GB CUDA):
+>
+> 1. **Qwen4 Compact & Custom `.strata` Vision Support (Terminal/CLI & Serve)**:
+>    - Probes actual `--features` (`vision=1`) rather than relying only on `--info` ([#8840](https://github.com/Niko1221/Strata/pull/8840)).
+>    - Preserves `--vision` file paths and `--vision-device` across `strata_engine_args()` for official and renamed/custom `.strata` Qwen4 builds ([#9327](https://github.com/Niko1221/Strata/pull/9327)).
+>    - Fixes `Service.has_vision()` for standalone Qwen4 engines so `/v1/models`, `/props`, `/health`, and `/v1/chat/completions` image inputs work reliably ([#8952](https://github.com/Niko1221/Strata/pull/8952)).
+> 2. **Qwen4 Agentic Tool-Calling Parser & API Reliability**:
+>    - Fixes `</think>` misclassified as quoted after closing quotes, double-quote pairs, closed Markdown fences, and closing inline-code backticks including punctuation and trailing-space spans ([#8084](https://github.com/Niko1221/Strata/issues/8084), [#8249](https://github.com/Niko1221/Strata/pull/8249) + review refinement, [#9256](https://github.com/Niko1221/Strata/pull/9256)).
+>    - Recovers inline tool calls emitted inside unfinished thinking blocks, after written `</think>`, in chained calls, and immediately following sentence-ending punctuation with `_in_code()` parity checking ([#8057](https://github.com/Niko1221/Strata/issues/8057), [#8073](https://github.com/Niko1221/Strata/pull/8073) + Dec 10 residual fix), plus `<invoke>` dialect recovery inside reasoning ([#7577](https://github.com/Niko1221/Strata/pull/7577)).
+>    - Collapses duplicate `<tool_call>` openers ([#8268](https://github.com/Niko1221/Strata/pull/8268)), strips dangling `</` closing-tag stubs ([#9051](https://github.com/Niko1221/Strata/pull/9051)), arms `ToolMarkupHold` for `family == "qwen4"` ([#9089](https://github.com/Niko1221/Strata/pull/9089) / [#8112](https://github.com/Niko1221/Strata/issues/8112)) and drops empty `<tool_call></tool_call>` pairs beside real calls ([#8679](https://github.com/Niko1221/Strata/pull/8679)), logs missing required arguments ([#9091](https://github.com/Niko1221/Strata/pull/9091)), emits non-empty `"signature": "strata"` on `/v1/messages` thinking blocks ([#8691](https://github.com/Niko1221/Strata/pull/8691) / [#8535](https://github.com/Niko1221/Strata/issues/8535)), and supports `items` filter on older Jinja ([#8787](https://github.com/Niko1221/Strata/pull/8787) / [#8784](https://github.com/Niko1221/Strata/issues/8784)).
+> 3. **Qwen4 Reasoning-Loop Recovery & KV Cache Prefix Reuse**:
+>    - Matches Qwen4's `"Reasoning effort is set to high."` / `xhigh.` system header in `"recover"` ([#8215](https://github.com/Niko1221/Strata/pull/8215)), adds opt-in `"reasoning_loop_recovery": "wrap"` closing loops cleanly with 100% live KV-prefix reuse and untouched sampling ([#9103](https://github.com/Niko1221/Strata/pull/9103)), falls back to `"wrap"` when `"recover"` cannot splice an effort header ([#9411](https://github.com/Niko1221/Strata/pull/9411) / [#8669](https://github.com/Niko1221/Strata/issues/8669)), and matches Qwen4's chat template `</think>` formatting for multi-turn KV reuse ([#8562](https://github.com/Niko1221/Strata/pull/8562)).
+>    - Also accepts `"reasoning_loop_recovery"` in `~/.config/strata/run-defaults.json`. See [ISSUE_PR_AUDIT.md](ISSUE_PR_AUDIT.md), [DEPENDENCY_GRAPH.md](DEPENDENCY_GRAPH.md), and [MERGE_PLAN.md](MERGE_PLAN.md).
+
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
 
