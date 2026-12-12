@@ -10433,6 +10433,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
+        if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+            configured_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+            os.environ.setdefault("STRATA_QWEN4_REUSE", str(configured_env.get("STRATA_QWEN4_REUSE", "1")))
+            os.environ.setdefault("STRATA_Q4_PICTURE_REUSE", str(configured_env.get("STRATA_Q4_PICTURE_REUSE", "1")))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
