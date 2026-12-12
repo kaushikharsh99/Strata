@@ -14,9 +14,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <memory>
+#include <list>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::q4lite {
@@ -118,7 +122,7 @@ public:
             if (mp.ids[i] != c.image_token) { ++i; continue; }
             std::vector<float> e;
             if (!pre[k].empty()) e = pre[k];
-            else if (!encode_one(ims[k], e, err, mp)) return false;
+            else if (!cached_encode(ims[k], e, err, mp)) return false;
             if (e.size() != static_cast<size_t>(tok[k]) * D) { err = "the picture reader returned " + std::to_string(e.size() / D) + " rows, expected " + std::to_string(tok[k]); return false; }
             std::copy(e.begin(), e.end(), mp.emb.begin() + static_cast<std::ptrdiff_t>(at * static_cast<size_t>(D)));
             for (int j = 0; j < tok[k]; ++j) mp.row[i + static_cast<size_t>(j)] = mp.emb.data() + (at + static_cast<size_t>(j)) * static_cast<size_t>(D);
@@ -143,6 +147,29 @@ public:
     const ling32::VisionGpuStats& gpu_stats() const { return gpu_stats_; }
 
 private:
+    struct CacheEntry { std::vector<float> emb; std::list<std::string>::iterator lru; };
+    static constexpr size_t CACHE_LIMIT = 64u << 20;
+    static std::string image_key(const ling32::PreparedImage& im, int dim) {
+        // Two independent 64-bit FNV-1a streams form a compact 128-bit digest.
+        uint64_t a = 14695981039346656037ULL, b = 7809847782465536322ULL;
+        auto add = [&](uint8_t x) { a = (a ^ x) * 1099511628211ULL; b = (b ^ (x + 0x9d)) * 14029467366897019727ULL; };
+        auto word = [&](uint32_t x) { for (int i=0;i<4;++i) add(static_cast<uint8_t>(x >> (i*8))); };
+        word(static_cast<uint32_t>(im.gh)); word(static_cast<uint32_t>(im.gw)); word(static_cast<uint32_t>(dim));
+        for (float v : im.pix) { uint32_t bits; std::memcpy(&bits, &v, sizeof bits); word(bits); }
+        std::string key(16, '\0');
+        for (int i=0;i<8;++i) { key[i]=static_cast<char>(a>>(8*i)); key[8+i]=static_cast<char>(b>>(8*i)); }
+        return key;
+    }
+    bool cached_encode(const ling32::PreparedImage& im, std::vector<float>& out, std::string& err, MmPrompt& mp) {
+        const auto key = image_key(im, cfg_.out_dim);
+        { std::lock_guard<std::mutex> lock(cache_mu_); auto it=cache_.find(key); if(it!=cache_.end()) { lru_.splice(lru_.begin(),lru_,it->second.lru); out=it->second.emb; return true; } }
+        if (!encode_one(im, out, err, mp)) return false;
+        const size_t bytes=out.size()*sizeof(float);
+        if (bytes && bytes<=CACHE_LIMIT) { std::lock_guard<std::mutex> lock(cache_mu_); auto found=cache_.find(key); if(found!=cache_.end()) { lru_.splice(lru_.begin(),lru_,found->second.lru); out=found->second.emb; return true; }
+            while(cache_bytes_+bytes>CACHE_LIMIT && !lru_.empty()) { auto old=std::prev(lru_.end()); auto e=cache_.find(*old); if(e!=cache_.end()) { cache_bytes_-=e->second.emb.size()*sizeof(float); cache_.erase(e); } lru_.erase(old); }
+            lru_.push_front(key); cache_bytes_+=bytes; cache_.emplace(key,CacheEntry{out,lru_.begin()}); }
+        return true;
+    }
     // strata-vision's record: int32 'SVE1', n, nx, ny, n_embd, then float32 [n][n_embd] (the grid is ny x nx merged tokens = a 2ny x 2nx patch grid)
     static bool load_sve(const std::string& path, std::vector<float>& rows, ling32::PreparedImage& im, std::string& err) {
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -184,6 +211,10 @@ private:
     std::unique_ptr<ling32::VisionGpu> gpu_;
     std::unique_ptr<ling32::VisionWeights> cpu_;
     ling32::VisionGpuStats gpu_stats_;
+    std::mutex cache_mu_;
+    std::list<std::string> lru_;
+    std::unordered_map<std::string, CacheEntry> cache_;
+    size_t cache_bytes_ = 0;
 };
 
 }  // namespace strata::q4lite

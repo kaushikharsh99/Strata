@@ -353,6 +353,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         elif s.vision in ("gpu", "cpu") and "--vision" in args:
             put("--vision-device", s.vision)
         cfg["args"] = args
+        if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+            env = cfg.setdefault("env", {})
+            env.setdefault("STRATA_QWEN4_REUSE", "1")
+            env.setdefault("STRATA_Q4_PICTURE_REUSE", "1")
         return cfg
     if s.context:
         put("--context" if cfg.get("arch") == "hy4-flash" else "--max-context", str(int(s.context)))
@@ -401,6 +405,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     elif s.vision and "--vision" not in args:
         args.append("--vision")
     cfg["args"] = args
+    if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+        env = cfg.setdefault("env", {})
+        env.setdefault("STRATA_QWEN4_REUSE", "1")
+        env.setdefault("STRATA_Q4_PICTURE_REUSE", "1")
     return cfg
 
 

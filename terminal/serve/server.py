@@ -4573,6 +4573,9 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+        env.setdefault("STRATA_QWEN4_REUSE", "1")
+        env.setdefault("STRATA_Q4_PICTURE_REUSE", "1")
     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
@@ -6319,10 +6322,8 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if getattr(self, "family", None) == "qwen4" and not images_of(messages):
+        if getattr(self, "family", None) == "qwen4":
             ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req))
-        elif getattr(self, "family", None) == "qwen4":
-            self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)")
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -7305,7 +7306,7 @@ class Service:
                         # into the next pass's prompt before the wrap-up (never streamed: the client sees the thinking end where it was cut), so
                         # that prompt extends what the engine holds and it continues instead of reading the whole prompt again (_q4s_overrun).
                         over = self._q4s_overrun(prompt, seg) if wrap else []
-                        elif wrap:
+                        if wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
@@ -9515,7 +9516,7 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             ids = svc.encode_prompt(messages, tools, kw, store=False)
-            if getattr(svc, "family", None) == "qwen4" and not images_of(messages):     # the prompt the request itself would send (prepare): its prompt_tokens
+            if getattr(svc, "family", None) == "qwen4":     # the prompt the request itself would send (prepare): its prompt_tokens
                 ids = svc._q4s_resume_ids(ids, kw, note=False, tools=with_history_tools(tools, req))
             self._json(200, {"input_tokens": len(ids)})
 
