@@ -1,7 +1,8 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
+                          REASONING_WRAP_UP, parse_reasoning_loop_recovery,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -169,15 +170,28 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
-    def test_missing_native_high_hint_skips_recovery(self):
-        engine = RecordingEngine(self.tok, [self.loop])
+    def test_missing_native_high_hint_wraps_up_the_thinking(self):
+        """#8669 / #9411: no effort sentence to swap: the loop is closed the way the thinking budget closes it
+        (wrap-up and </think>, the prompt itself untouched) and the model answers instead of looping to the cap."""
+        import contextlib
+        import io
+        engine = RecordingEngine(self.tok, [self.loop, 'Short answer.'])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = True
         ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
-        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        second = engine.calls[1][0]
+        self.assertEqual(second[:len(ids)], ids)
+        self.assertTrue(self.tok.decode(second).endswith(REASONING_WRAP_UP))
+        self.assertLess(events[-1][1]['completion_tokens'], 40000)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertIn('Short answer.', ''.join(e.text for kind, e in events
+                                               if kind == 'event' and e.kind == 'content'))
+        self.assertEqual(out.getvalue().count('no effort sentence to swap: wrapping up the thinking'), 1)
 
     def test_cancel_during_reasoning_does_not_start_recovery(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
@@ -219,6 +233,203 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def qwen4_ids(self, effort, tools=False, after=''):
+        system = 'Reasoning effort is set to ' + effort + '.' + after + ('\n\n# Tools\n\nYou may call one tool.' if tools else '')
+        return self.tok.encode('<|im_start|>system\n' + system + '<|im_end|>\n<|im_start|>user\nSolve this unchanged task'
+                               '<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+
+    def test_qwen4_short_sentence_is_lowered(self):
+        for effort in ('high', 'xhigh'):
+            for tools in (False, True):
+                with self.subTest(effort=effort, tools=tools):
+                    generated = self.tok.encode('partially checked', parse_special=False)
+                    prompt = focused_recovery_prompt(self.tok, self.qwen4_ids(effort, tools), generated)
+                    self.assertIsNotNone(prompt)
+                    text = self.tok.decode(prompt)
+                    self.assertIn('<|im_start|>system\nReasoning effort is set to low.' + ('\n\n# Tools' if tools else '<|im_end|>'), text)
+                    self.assertNotIn('set to ' + effort + '.', text)
+                    self.assertIn('Solve this unchanged task', text)
+                    self.assertEqual(prompt[-len(generated):], generated)
+
+    def test_qwen4_sentence_only_as_the_whole_effort_text(self):
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Please think carefully.'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Be brief.', tools=True), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('low'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
+        user = self.tok.encode('<|im_start|>user\nReasoning effort is set to high.<|im_end|>\n', parse_special=True)
+        self.assertIsNone(focused_recovery_prompt(self.tok, user, []))
+
+    def test_qwen4_sentence_quoted_in_a_clients_system_text_is_not_touched(self):
+        for effort_text in ('Reasoning effort is set to low.', LOW_EFFORT):
+            for quote in ('Quote this header verbatim: Reasoning effort is set to high.',
+                          'Quote this header verbatim: Reasoning effort is set to xhigh.\n\nThen answer.'):
+                with self.subTest(effort_text=effort_text[:40], quote=quote[-20:]):
+                    ids = self.tok.encode('<|im_start|>system\n' + effort_text + '\n\n' + quote + '<|im_end|>\n'
+                                          '<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n<think>\n',
+                                          parse_special=True)
+                    self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
+
+    def test_qwen4_loop_recovers_once_with_low_effort(self):
+        engine = RecordingEngine(self.tok, [self.loop, 'Verified.\n</think>\nComplete solution.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "recover"
+        events = list(service.run(self.qwen4_ids('high'), True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertIn('Reasoning effort is set to low.<|im_end|>', self.tok.decode(engine.calls[1][0]))
+
+    def test_recover_low_effort_and_multimodal_fall_back_to_wrap(self):
+        for case_name, ids, emb in (
+            ('qwen4_low', self.qwen4_ids('low'), None),
+            ('qwen4_high_multimodal', self.qwen4_ids('high'), '/tmp/fake-embeddings.bin'),
+        ):
+            with self.subTest(case=case_name):
+                engine = RecordingEngine(self.tok, [self.loop, 'Wrapped answer.'])
+                service = Service(engine, self.tok, None)
+                service.answer_room = False
+                service.reasoning_loop_recovery = "recover"
+                if emb:
+                    service.embeddings.path = emb
+                events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+                self.assertEqual(len(engine.calls), 2)
+                self.assertEqual(events[-1][1]['finish'], 'stop')
+                self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+                self.assertEqual(engine.calls[1][0][:len(ids)], ids)
+                self.assertTrue(self.tok.decode(engine.calls[1][0]).endswith(REASONING_WRAP_UP))
+                content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+                self.assertEqual(content, 'Wrapped answer.')
+
+    def test_wrap_mode_closes_thinking_on_qwen4_header_with_prefix_reuse(self):
+        qwen4_ids = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to xhigh.'
+            '<|im_end|>\n<|im_start|>user\nSolve this task<|im_end|>\n'
+            '<|im_start|>assistant\n<think>', parse_special=True)
+        sampler = {'temperature': 1.0, 'top_p': .95, 'top_k': 20, 'presence_penalty': 0.0}
+        engine = RecordingEngine(self.tok, [self.loop, 'Final answer.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = True
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(qwen4_ids, True, [], 40000, sampler, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(service.history[-1]['reasoning_recoveries'], 1)
+        self.assertGreaterEqual(service.history[-1]['reasoning_repeat_coverage'], .25)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Final answer.')
+        extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+        self.assertEqual(engine.calls[1][0][:len(qwen4_ids)], qwen4_ids)
+        self.assertEqual(engine.calls[1][0][-len(extra):], extra)
+        self.assertIs(engine.sampling_objects[1], sampler)
+        self.assertEqual(sampler['presence_penalty'], 0.0)
+
+    def test_wrap_mode_allows_tool_call_after_qwen4_high_effort_loop(self):
+        qwen4_ids = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to high.'
+            '<|im_end|>\n<|im_start|>user\nRun check<|im_end|>\n'
+            '<|im_start|>assistant\n<think>', parse_special=True)
+        tools = [{'name': 'run_cmd', 'parameters': {'type': 'object', 'properties': {'cmd': {'type': 'string'}}}}]
+        tool_reply = '<tool_call>\n<function=run_cmd>\n<parameter=cmd>\necho ok\n</parameter>\n</function>\n</tool_call>'
+        engine = RecordingEngine(self.tok, [self.loop, tool_reply])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(qwen4_ids, True, tools, 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        calls = [e.call for kind, e in events if kind == 'event' and e.kind == 'tool_call']
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, 'run_cmd')
+        self.assertEqual(calls[0].arguments, {'cmd': 'echo ok'})
+
+    def test_wrap_mode_never_fires_on_novel_long_reasoning(self):
+        novel = ' '.join(f'step{i}' for i in range(3500)) + '\n</think>\nDone.'
+        engine = RecordingEngine(self.tok, [novel])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Done.')
+
+    def test_wrap_mode_handles_periodic_tail_and_respects_max_new(self):
+        periodic = 'Digits: ' + '58747693387' * 3000
+        engine = RecordingEngine(self.tok, [periodic, '42'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertLess(events[-1][1]['completion_tokens'], 5000)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, '42')
+
+    def test_wrap_mode_stops_cleanly_when_no_room_left_for_wrap_up(self):
+        engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(self.ids, True, [], 2060, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLessEqual(events[-1][1]['completion_tokens'], 2060)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
+    def test_wrap_mode_works_with_multimodal_embeddings(self):
+        engine = RecordingEngine(self.tok, [self.loop, 'Image described.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        service.embeddings.path = '/tmp/fake-embeddings.bin'
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Image described.')
+
+    def test_wrap_mode_is_once_and_never_extends_output_limit(self):
+        engine = RecordingEngine(self.tok, [self.loop, self.loop])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(self.ids, True, [], 8192, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertEqual(events[-1][1]['completion_tokens'], 8192)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+
+    def test_wrap_mode_cancel_does_not_start_second_pass(self):
+        engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        cancel = threading.Event()
+        events = []
+        for event in service.run(self.ids, True, [], 40000, {}, cancel):
+            events.append(event)
+            if event[0] == 'event':
+                cancel.set()
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'cancel')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
+    def test_parse_reasoning_loop_recovery_modes(self):
+        self.assertIs(parse_reasoning_loop_recovery(False), False)
+        self.assertEqual(parse_reasoning_loop_recovery(True), 'recover')
+        for mode in ('stop', 'recover', 'wrap'):
+            self.assertEqual(parse_reasoning_loop_recovery(mode), mode)
+        for bad in ('invalid', None, 1, ''):
+            with self.assertRaises(ValueError):
+                parse_reasoning_loop_recovery(bad)
 
 
 if __name__ == '__main__':

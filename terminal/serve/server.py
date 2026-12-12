@@ -68,6 +68,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
+    THINKING_SIGNATURE,
     anthropic_collect,
 )
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
@@ -122,6 +123,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
+    parse_reasoning_loop_recovery,
     reasoning_repeat_coverage,
     rttime_limit_note,
     write_temporary,
@@ -4750,6 +4752,7 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
+        self.wrap_up = qwen4_dialect.REASONING_WRAP_UP if family == "qwen4" else None
         if family == "hy4-flash":
             # hy4-flash writes `<think:TK>` and `<tool_call:TK>NAME<arg_key:TK>...`, and TK is set by the TEMPLATE
             # (`{%- set HYTK = ':6124c78e' %}`) rather than by the grammar - so it is read from the template
@@ -4776,6 +4779,11 @@ class Service:
         _frontend.use_family(family)
 
     _force_text = None
+    wrap_up = None          # the family's own wrap-up of a thinking budget/loop (set_family); None: the Qwen form's
+
+    def wrap_up_text(self, parser) -> str:
+        """What closes thinking (#8562): parser's own (Inkling), family's (Qwen4), else Qwen form's, matching chat template."""
+        return getattr(parser, "wrap_up", None) or self.wrap_up or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
 
     def force_text(self, force):
         """forced_call's opening of the call the reply must make, in this model's spelling."""
@@ -6540,7 +6548,7 @@ class Service:
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
@@ -6725,7 +6733,7 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        seg, wrap, loop_wrap, loop_wrap_fallback, leaving = [], False, False, False, False
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -6788,18 +6796,29 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                in_reasoning = parser.state == "reasoning" or getattr(parser, "reasoning_now", False)
+                                if (self.reasoning_loop_recovery and not recovery_count and in_reasoning
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
-                                    next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
-                                            break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
+                                    if self.reasoning_loop_recovery in ("wrap", "recover") and not parser.clean:
+                                        pass
+                                    else:
+                                        next_loop_check = n + LOOP_CHECK_EVERY
+                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                        if repeat_coverage >= LOOP_COVERAGE:
+                                            if self.reasoning_loop_recovery == "stop":
+                                                looped = True        # #728: end the reply here, as for a repeated token
+                                                break
+                                            if self.reasoning_loop_recovery == "wrap":
+                                                wrap = loop_wrap = True
+                                                break
+                                            if not emb:              # "recover": not for a request with pictures
+                                                recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                                if recover_prompt is not None:
+                                                    break
+                                            # #9411 / #8669: no effort header to swap (or picture request): wrap up cleanly instead of looping to cap
+                                            if parser.clean:
+                                                wrap = loop_wrap = loop_wrap_fallback = True
                                                 break
                                 if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
@@ -7013,7 +7032,7 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            text = self.wrap_up_text(parser) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -7023,7 +7042,21 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if loop_wrap:
+                            recovery_count += 1
+                            with self.status_lock:
+                                st["reasoning_recoveries"] = recovery_count
+                            if trace is not None:
+                                trace["reasoning_recoveries"] = recovery_count
+                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                            if loop_wrap_fallback:
+                                print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}) "
+                                      "and no effort sentence to swap: wrapping up the thinking (reasoning_loop_recovery)",
+                                      flush=True)
+                            else:
+                                print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}); "
+                                      'wrapping up the thinking (reasoning_loop_recovery: "wrap")', flush=True)
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
@@ -7201,6 +7234,11 @@ class Service:
         if getattr(parser, "notes", None):
             self.totals["tool_args_repaired"] = self.totals.get("tool_args_repaired", 0) + len(parser.notes)
             print(f"[strata] {len(parser.notes)} tool call argument(s) repaired: {'; '.join(sorted(set(parser.notes)))}", flush=True)
+        missing_req = getattr(parser, "missing_required", None) or []
+        if missing_req:
+            self.totals["tool_calls_missing_required"] = self.totals.get("tool_calls_missing_required", 0) + len(missing_req)
+            desc = "; ".join(f"{m['name']} missing {','.join(m['missing'])}" for m in missing_req)
+            print(f"[strata] tool call(s) missing required args ({desc})", flush=True)
         rejected = []
         if parser.unread:
             named = getattr(parser, "unread_names", None)
@@ -7569,7 +7607,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     index, open_kind, used_tool = -1, None, False
 
     def close():
-        return ("content_block_stop", {"type": "content_block_stop", "index": index})
+        if open_kind == "thinking":                # #8535: Anthropic sends the signature last, before the block stops
+            yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                          "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}}
+        yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
@@ -7594,10 +7635,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
-                    yield close()
+                    yield from close()
                 index += 1
                 open_kind = want
-                block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
+                block = {"thinking": {"type": "thinking", "thinking": "", "signature": THINKING_SIGNATURE},
                          "text": {"type": "text", "text": ""},
                          "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
                                       ev.call.name if ev.call else "", "input": {}}}[want]
@@ -7616,7 +7657,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
             if open_kind is not None:
-                yield close()
+                yield from close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
@@ -10459,13 +10500,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
-    if recovery is True:
-        recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
-                         f"not {recovery!r}")
-    svc.reasoning_loop_recovery = recovery
+    try:
+        svc.reasoning_loop_recovery = parse_reasoning_loop_recovery(cfg.get("reasoning_loop_recovery", False))
+    except ValueError as e:
+        raise SystemExit(f"[strata] {e}")
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group

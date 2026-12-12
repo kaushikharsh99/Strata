@@ -138,9 +138,24 @@ HOLD_KEY = "_strata_hold"
 KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request - the engine keeps the slot's prompt-end checkpoint (ckpt=0; the server sets it)
 
 
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# #728 / #9103: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
+# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) lowers the effort header or wraps up;
+# "wrap" closes the thinking with REASONING_WRAP_UP and lets the model answer from the live KV prefix.
+REASONING_LOOP_RECOVERY_MODES = ("stop", "recover", "wrap")
+
+
+def parse_reasoning_loop_recovery(value):
+    """Validate config "reasoning_loop_recovery": false (default), "stop", "recover" (or true), or "wrap"."""
+    if value is True:
+        return "recover"
+    if value is False:
+        return False
+    if value in REASONING_LOOP_RECOVERY_MODES:
+        return value
+    raise ValueError('config "reasoning_loop_recovery" must be false, "stop", "recover" or "wrap", '
+                     f"not {value!r}")
+
+
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -189,11 +204,18 @@ def reasoning_repeat_coverage(text):
     return len(covered) / (len(words) - start)
 
 
+# Qwen4-35B-A3B (#8215): its template (chat_template.jinja) writes only `Reasoning effort is set to X.`
+# at the start of the first system message.  Only that position is rewritten to low so client-quoted text is safe.
+QWEN4_EFFORT_SWAPS = (("Reasoning effort is set to xhigh", "Reasoning effort is set to low"),
+                      ("Reasoning effort is set to high", "Reasoning effort is set to low"))
+
+
 def focused_recovery_prompt(tok, ids, generated):
     """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
     every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
     `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
-    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
+    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted.
+    Qwen4's short sentence (QWEN4_EFFORT_SWAPS) counts only when opening the first system message."""
     end = tok.encode(IM_END, parse_special=True)
     if len(end) != 1 or end[0] not in ids:
         return None
@@ -204,6 +226,15 @@ def focused_recovery_prompt(tok, ids, generated):
     for i in range(len(head) - len(old) + 1):
         if head[i:i + len(old)] == old:
             return ids[:i] + new + ids[i + len(old):] + list(generated)
+    for high, low in QWEN4_EFFORT_SWAPS:
+        old, new = tok.encode(high, parse_special=False), tok.encode(low, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] != old or tok.decode(head[:i]) != "<|im_start|>system\n":
+                continue
+            j = i + len(old)
+            rest = tok.decode(head[j:j + 4])
+            if (j + 1 == len(head) and rest == ".") or rest.startswith(".\n\n"):
+                return ids[:i] + new + ids[j:] + list(generated)
     return None
 
 

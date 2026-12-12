@@ -61,6 +61,28 @@ class BareCallInReasoning(unittest.TestCase):
             self.assertEqual(calls(evs), [])
             self.assertIn("<function=exec>", text(evs, "reasoning"))
 
+    def test_two_wrapped_calls_inline_in_the_reasoning(self):
+        wrapped = "<tool_call>\n" + PLAIN + "\n</tool_call>"
+        for evs in self.each("Let me check." + wrapped + wrapped):
+            self.assertEqual(calls(evs), [("exec", {"path": "a.py"})] * 2)
+
+    def test_a_single_wrapped_call_after_sentence_punctuation_in_reasoning(self):
+        # Dec 10 #8057 residual (Marci995 / PPicku): single call appended right after '.' without newline or </think>
+        inline = '<tool_call> <function=exec> <parameter=path>a.py</parameter> </function> </tool_call>'
+        multiline = '<tool_call>\n' + PLAIN + '\n</tool_call>'
+        for prefix in ("Also OK.", "Search node_modules. "):
+            for wrapped in (inline, multiline):
+                with self.subTest(prefix=prefix, inline=(wrapped is inline)):
+                    for evs in self.each(prefix + wrapped):
+                        self.assertEqual(calls(evs), [("exec", {"path": "a.py"})])
+                        self.assertEqual(text(evs, "reasoning"), prefix)
+
+    def test_a_call_after_prose_on_the_written_end_marker_line(self):
+        marker = "`" + "<" + "/think>" + "`"
+        t = "Plan.\n" + marker + "\nFixing: <tool_call>\n" + PLAIN + "\n</tool_call>"
+        for evs in self.each(t):
+            self.assertEqual(calls(evs), [("exec", {"path": "a.py"})])
+
     def test_the_quote_guards_hold(self):
         for t in ("I would write `" + PLAIN + "` like this.\n</think>\n\nok",
                   "Mid-sentence " + PLAIN + " and on.\n</think>\n\nok",

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 
+#: #8535 / #8691: non-empty signature on /v1/messages thinking blocks so strict clients keep thinking across turns.
+THINKING_SIGNATURE = "strata"
+
 
 def anthropic_collect(events) -> dict:
     msg, blocks = None, []
@@ -21,6 +24,8 @@ def anthropic_collect(events) -> dict:
                 b["text"] += d["text"]
             elif d["type"] == "thinking_delta":
                 b["thinking"] += d["thinking"]
+            elif d["type"] == "signature_delta":    # #8535: the thinking block's signature, sent before its stop
+                b["signature"] = d["signature"]
             else:                                  # input_json_delta pieces: parsed when complete
                 b["_json"] = b.get("_json", "") + d["partial_json"]
         elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:

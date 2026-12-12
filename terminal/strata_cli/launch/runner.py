@@ -718,6 +718,9 @@ def read_user_defaults(path: Path | None = None) -> tuple[dict, list[str]]:
                     if v not in ("text", "call"):
                         raise ValueError('expected "text" or "call"')
                     checked = v
+                elif name == "reasoning_loop_recovery":
+                    from serve.server_parts.base import parse_reasoning_loop_recovery
+                    checked = parse_reasoning_loop_recovery(v)
                 elif name in runconfig.SPEC and name not in _DEFAULTS_NOT:
                     checked = runconfig.check(name, v, {})
                 else:

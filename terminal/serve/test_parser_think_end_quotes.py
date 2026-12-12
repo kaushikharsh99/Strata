@@ -32,6 +32,31 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("It is `x`" + END + "answer", "It is `x`", "answer")
         self.check("she said 'go.'" + END + "ok", "she said 'go.'", "ok")
 
+    def test_an_answer_that_opens_with_the_quote_the_reasoning_closed(self):
+        self.check('KEY = "_strata_keep_ckpt"' + END + '"_strata_keep_ckpt"', 'KEY = "_strata_keep_ckpt"', '"_strata_keep_ckpt"')
+        self.check("It is `x`" + END + "`x`", "It is `x`", "`x`")
+        code = "```python\ndef f():\n    return 1\n```"
+        self.check(code + END + "```python\ndef f(): pass\n```", code, "```python\ndef f(): pass\n```")
+        self.check("use ``" + END + "`` here\n" + END + "\n\nok", "use ``" + END + "`` here\n", "ok")
+        self.check('HEADER = "x-billing-header:"' + END + "`x-billing-header:`", 'HEADER = "x-billing-header:"', "`x-billing-header:`")
+        self.check('START = "<parameter="' + END + '"<parameter="', 'START = "<parameter="', '"<parameter="')
+
+    def test_a_backtick_that_closes_inline_code_or_a_fence_8084(self):
+        self.check("delete `this.sound.tearOff();`" + END + "now `GameEngine`", "delete `this.sound.tearOff();`", "now `GameEngine`")
+        code = "```js\nf();\n```"
+        self.check(code + END + "`onModalAction` gets a branch", code, "`onModalAction` gets a branch")
+        self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n", "ok")
+
+    def test_a_code_span_that_ends_in_a_space(self):
+        self.check("Replace with `x = 1 `" + END + "answer", "Replace with `x = 1 `", "answer")
+        self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n", "ok")
+
+    def test_closing_backtick_after_punctuation_9256(self):
+        for code in ("return view;", "x = (", "x <", "key:", "a,", "x = 1 "):
+            thought = "Replace with `" + code + "`"
+            self.check(thought + END + "answer", thought, "answer")
+            self.check_every_split(thought + END + "answer", thought, "answer")
+
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")
 
