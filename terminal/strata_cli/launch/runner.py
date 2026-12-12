@@ -328,7 +328,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
         if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
             from strata_control import qwen4_family as _q4
-            q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
+            q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args)) or _q4.build_of_custom_strata(cfg)
             if s.context:
                 from strata_control import qwen4_fit as _q4f
                 put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
@@ -956,6 +956,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg["args"] = cargs
             elif s.vision in ("gpu", "cpu") and "--vision" in cargs and "--vision-device" not in extra:
                 extra = {**extra, "--vision-device": s.vision}
+    q4_vision_off = False
     if is_qwen4:                                             # --thinking is serve's (the chat template's switch); the sidecar is the config key qwen4_mtp, turned into the engine's flags at the start (serve)
         from strata_control import qwen4_family
         effort = qwen4_family.effort_of(s.effort) or qwen4_family.effort_of(s.thinking)       # --effort wins; --thinking on|off is the alias (high | off); nothing said: the saved one stays
@@ -992,13 +993,16 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         else:
             cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
         vision_build = q4_build or qwen4_family.build_of_custom_strata(cfg)
-        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(vision_build, cfg.get("backend"))):
+        q4_vision_off = isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(vision_build, cfg.get("backend")))
+        if q4_vision_off:
             cargs = [str(a) for a in cfg["args"]]
-            vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
-            while vflag in cargs:
-                at = cargs.index(vflag)
-                del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
+            for vflag in ("--vision", "--vision-device", "--vision-max-pixels"):
+                while vflag in cargs:
+                    at = cargs.index(vflag)
+                    del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
             cfg["args"] = cargs
+        elif isinstance(cfg.get("args"), list) and s.vision in ("gpu", "cpu") and qwen4_family.ENGINE_FILE_FLAGS["vision"] in cfg["args"] and qwen4_family.uses_standalone_host(vision_build, cfg.get("backend")) and "--vision-device" not in extra:
+            extra = {**extra, "--vision-device": s.vision}
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -1012,6 +1016,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg[key] = _ua_off.flat([g for g in _ua_off.groups(cfg[key]) if _ua_off.flag_of(g) not in loop_flags])
         if not cfg.get(_ua_off.USER_KEY):
             cfg.pop(_ua_off.USER_KEY, None)
+    if is_qwen4 and q4_vision_off:
+        from strata_control import user_args as _ua_voff
+        vision_flags = frozenset(qwen4_family.STRATA_VISION_FLAGS)
+        for key in ("args", _ua_voff.USER_KEY):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _ua_voff.flat([g for g in _ua_voff.groups(cfg[key]) if _ua_voff.flag_of(g) not in vision_flags])
+        if not cfg.get(_ua_voff.USER_KEY):
+            cfg.pop(_ua_voff.USER_KEY, None)
     if e_changes:
         cfg["env"] = tune_knobs.apply_to_env(dict(cfg.get("env") or {}), e_changes)
     from strata_control import draft_layer

@@ -574,14 +574,18 @@ def is_strata_q4_exe(exe) -> bool:
 
 
 def is_strata_build(cfg: dict | None) -> bool:
-    """The run config is a Qwen4 .strata build (Compact / Balanced / Ultra) that runs on strata-q4-lite: its model name or model file names one of the three builds.
+    """The run config is a Qwen4 .strata build (Compact / Balanced / Ultra) that runs on strata-q4-lite: its model name, model file, or custom base_model names one of the three builds.
     False when the config is converted for the main `strata` engine (e.g. `STRATA_QWEN4_ON_MAIN=1` or `--pack` + `<Tier>.gguf` on `strata`)."""
     if not is_qwen4(cfg):
         return False
     from strata_control import qwen4_family
     if qwen4_family.is_main_converted_config(cfg):
         return False
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    build = (
+        qwen4_family.build_of_model_name(cfg.get("model_name"))
+        or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        or qwen4_family.build_of_custom_strata(cfg)
+    )
     if build not in qwen4_family.BUILDS:
         return False
     par = _requested_parallel([str(a) for a in (cfg.get("args") or [])], cfg) or 1
@@ -601,7 +605,12 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    build = (
+        qwen4_family.build_of_model_name(cfg.get("model_name"))
+        or qwen4_family.build_of_file(qwen4_family.model_arg(args))
+        or qwen4_family.build_of_custom_strata(cfg)
+        or qwen4_family.DEFAULT_BUILD
+    )
     wants_pictures = "--vision" in args
     pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
     if wants_pictures and not pictures_ok and announce:
@@ -640,7 +649,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         i += 1
     if dropped and announce:
         print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
-    build = qwen4_family.build_of_config(cfg, out)                      # #8403: a config copied to another model_name runs the same file, so the file says the build
+    build = qwen4_family.build_of_config(cfg, out) or qwen4_family.build_of_custom_strata(cfg)                      # #8403: a config copied to another model_name runs the same file, so the file says the build
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
         if announce and (cfg.get(qwen4_family.LOOP_CONFIG_KEY) or any(f in out for f in qwen4_family.ALL_LOOP_FLAGS)):        # never silent: the person asked for Loop and does not get it
             print(f"[strata] Qwen4-35B-A3B: {LOOP_OFF_NOTE if build is None else qwen4_family.loop_coming_note(build, cfg.get('backend'))}", flush=True)

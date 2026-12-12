@@ -95,8 +95,12 @@ class Config(unittest.TestCase):
         args = ["--model", "C:/m/My-Balanced.strata", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata"]
         base = {**BASE, "model_name": "qwen4-35b-a3b-custom-my-balanced", "args": args, "backend": "cuda",
                 "custom": True, "base_family": FAM, "base_model": "Balanced"}
-        self.assertEqual(value(derive(base, vision="cpu")["args"], "--vision"), args[-1])
-        self.assertNotIn("--vision", derive(base, vision="off")["args"])
+        cpu_cfg = derive(base, vision="cpu")
+        self.assertEqual(value(cpu_cfg["args"], "--vision"), args[-1])
+        self.assertEqual(value(cpu_cfg["args"], "--vision-device"), "cpu")
+        off_cfg = derive(cpu_cfg, vision="off")
+        self.assertNotIn("--vision", off_cfg["args"])
+        self.assertNotIn("--vision-device", off_cfg["args"])
         for metadata in ({"custom": False}, {"base_model": "unknown"}, {"base_family": "ling-3.2-air"}, {"backend": "sycl"}):
             with self.subTest(metadata=metadata), mock.patch.dict(F.STRATA_SYCL_READY, {"vision": False}):
                 self.assertNotIn("--vision", derive({**base, **metadata}, vision="cpu")["args"])

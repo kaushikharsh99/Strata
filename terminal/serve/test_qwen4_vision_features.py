@@ -250,5 +250,49 @@ class HasVision(unittest.TestCase):
         self.assertFalse(self._service(q4s=False, info={"images": 1}).has_vision())
 
 
+class CustomStrataBuild(unittest.TestCase):
+    """Custom Qwen4 .strata builds (`custom: True, base_family: qwen4-35b-a3b, base_model: Compact|Balanced|Ultra`) route through `is_strata_build` and `strata_engine_args`."""
+
+    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite",
+           "model_name": "qwen4-35b-a3b-custom-my-compact", "custom": True, "base_family": "qwen4-35b-a3b", "base_model": "Compact",
+           "drafting": "off", "backend": "cuda",
+           "args": ["--model", "C:/m/My-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf",
+                    "--max-ctx", "131072", "--kv", "int8", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata"]}
+
+    def setUp(self):
+        K._FEATURES.clear()
+        self.addCleanup(K._FEATURES.clear)
+        patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.exe = str(Path(self.dir.name) / "strata-q4-lite")
+        Path(self.exe).write_bytes(b"x")
+
+    def test_is_strata_build_recognizes_custom_base_model(self):
+        self.assertTrue(K.is_strata_build(self.CFG))
+        self.assertFalse(K.is_strata_build({**self.CFG, "custom": False}))
+
+    def test_custom_strata_keeps_vision_path_and_applies_reserve_on_small_vram(self):
+        with mock.patch("subprocess.run", return_value=done(0, "features vision=1 mtp=1\n")), \
+                mock.patch.object(F, "engine_has", return_value=True), \
+                mock.patch.object(F, "card_vram_gib", return_value=6.0), \
+                mock.patch.object(F, "card_is_unified", return_value=False), \
+                mock.patch.object(F, "wddm_card", return_value=False):
+            got = server.engine_args(self.CFG, self.exe, announce=False)
+        self.assertEqual(got[got.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
+        self.assertEqual(got[got.index("--vision-reserve-mib") + 1], "0")
+
+    def test_custom_strata_drops_vision_on_vision_0_and_exit_2(self):
+        for rc, out in ((0, "features vision=0\n"), (2, "")):
+            K._FEATURES.clear()
+            with self.subTest(rc=rc), mock.patch("subprocess.run", return_value=done(rc, out)), \
+                    mock.patch.object(F, "wddm_card", return_value=False):
+                got = server.engine_args({**self.CFG, "args": [*self.CFG["args"], "--vision-device", "cpu"]}, self.exe, announce=False)
+            self.assertNotIn("--vision", got)
+            self.assertNotIn("--vision-device", got)
+
+
 if __name__ == "__main__":
     unittest.main()

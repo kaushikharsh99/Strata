@@ -4061,6 +4061,59 @@ class WebApp(unittest.TestCase):
         self.assertEqual(m["live"]["state"], "idle")
         self.assertEqual(m["requests"][0]["output_tokens"], 5)
 
+    def test_standalone_qwen4_discovery_and_props_reflect_engine_images(self):
+        svc = self.svc
+        with mock.patch.object(svc, "q4s", True):
+            for images in (0, 1):
+                with self.subTest(images=images), mock.patch.object(svc.engine, "info", {"images": images}, create=True):
+                    code, _, body = self.get("/v1/models")
+                    self.assertEqual(code, 200)
+                    model = json.loads(body)["data"][0]
+                    self.assertEqual(model["architecture"]["input_modalities"],
+                                     ["text", "image"] if images else ["text"])
+                    code, _, props_body = self.get("/props")
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(props_body)["modalities"]["vision"], bool(images))
+                    code, _, health_body = self.get("/health")
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(health_body)["images"], bool(images))
+
+    def test_standalone_qwen4_image_chat_completion(self):
+        import base64
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), (255, 0, 0)).save(buf, format="PNG")
+        png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        payload = json.dumps({
+            "model": self.svc.model,
+            "max_tokens": 32,
+            "reasoning_effort": "off",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "What shape and color?"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+            ]}],
+        }).encode("utf-8")
+
+        def post():
+            req = urllib.request.Request(self.base + "/v1/chat/completions", data=payload,
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        with mock.patch.object(self.svc, "q4s", True):
+            with mock.patch.object(self.svc.engine, "info", {"images": 0}, create=True):
+                code, resp = post()
+                self.assertEqual(code, 400)
+                self.assertIn("does not read images", resp.get("message") or resp.get("error", {}).get("message", ""))
+            with mock.patch.object(self.svc.engine, "info", {"images": 1}, create=True):
+                code, resp = post()
+                self.assertEqual(code, 200)
+                self.assertIn("hello", resp["choices"][0]["message"]["content"])
+
     def test_model_discovery_and_props(self):
         svc = self.svc
         previous = svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared
